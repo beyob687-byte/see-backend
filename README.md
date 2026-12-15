@@ -301,6 +301,8 @@ Creates a new `pending` renewal payment using `membership_types.annual_fee` for 
 | `PATCH` | `/api/payments/:id/confirm` | `admin`, `finance` | Manually confirm bank transfer / cash payments |
 
 #### `POST /api/payments/:id/chapa/initialize`
+Calls **Chapa API v2** (`POST https://api.chapa.global/v2/payments/hosted`) with `Idempotency-Key: <tx_ref>`, `merchant_reference`, and `customer: { email, first_name, last_name }`. Automatically omits `return_url` when not `https://` and omits `callback_url` when `APP_BASE_URL` is not `https://` or points to `localhost`/`127.0.0.1` (Chapa v2 rejects `http://` and `localhost` URLs).
+
 Optional request body (`return_url` defaults to `${CORS_ORIGIN}/profile/payment-callback` and automatically appends `tx_ref` as a query parameter):
 ```json
 {
@@ -310,15 +312,15 @@ Optional request body (`return_url` defaults to `${CORS_ORIGIN}/profile/payment-
 Response (`200 OK`):
 ```json
 {
-  "checkout_url": "https://checkout.chapa.co/checkout/payment/...",
+  "checkout_url": "https://checkout.chapa.co/...",
   "tx_ref": "SEE-<payment_id_prefix>-<timestamp>"
 }
 ```
 
 #### `GET /api/payments/chapa/verify/:tx_ref` & `POST /api/payments/chapa/webhook`
-- Webhook verifies the HMAC-SHA256 signature from `x-chapa-signature` or `chapa-signature` using `CHAPA_WEBHOOK_SECRET`.
+- Webhook verifies the HMAC-SHA256 signature from `x-chapa-signature` or `chapa-signature` using `CHAPA_WEBHOOK_SECRET` and extracts either `merchant_reference` (Chapa v2) or `tx_ref` (Chapa v1).
 - Both endpoints are **idempotent**: if the payment is already `'paid'`, they return `200` with the payment and `certificates` immediately without calling Chapa again.
-- Otherwise, they verify the transaction directly with Chapa (`https://api.chapa.co/v1/transaction/verify/:tx_ref`), update the payment to `status: "paid"` and `method: "chapa"`, and re-fetch the payment so trigger-populated `paid_at`, `expires_at`, and `certificates` are returned.
+- Otherwise, they verify the transaction directly with **Chapa API v2** (`GET https://api.chapa.global/v2/payments/:tx_ref/verify`), update the payment to `status: "paid"` and `method: "chapa"`, and re-fetch the payment so trigger-populated `paid_at`, `expires_at`, and `certificates` are returned.
 
 #### `PATCH /api/payments/:id/confirm`
 Request body:

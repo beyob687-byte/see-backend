@@ -10,6 +10,8 @@ import {
   listPaymentsQuerySchema,
 } from "./payments.schema.js";
 
+const CHAPA_V2_BASE_URL = "https://api.chapa.global/v2";
+
 const PAYMENT_INCLUDE = {
   applications: {
     include: {
@@ -19,21 +21,36 @@ const PAYMENT_INCLUDE = {
   certificates: true,
 } as const;
 
-interface ChapaInitResponse {
+interface ChapaV2InitResponse {
   status?: string;
   message?: unknown;
+  checkout_url?: string;
+  payment_url?: string;
+  reference?: string;
+  chapa_reference?: string;
+  id?: string;
   data?: {
     checkout_url?: string;
+    payment_url?: string;
+    reference?: string;
+    chapa_reference?: string;
+    merchant_reference?: string;
+    id?: string;
   };
 }
 
-interface ChapaVerifyResponse {
+interface ChapaV2VerifyResponse {
   status?: string;
   message?: unknown;
+  reference?: string;
+  merchant_reference?: string;
+  amount?: string | number;
+  currency?: string;
   data?: {
     status?: string;
     tx_ref?: string;
     reference?: string;
+    merchant_reference?: string;
     amount?: string | number;
     currency?: string;
   };
@@ -45,6 +62,11 @@ function getChapaSecretKey(): string {
     throw new AppError(500, "CHAPA_SECRET_KEY is not configured");
   }
   return key;
+}
+
+function isLocalhostUrl(urlStr: string): boolean {
+  const lower = urlStr.toLowerCase();
+  return lower.includes("localhost") || lower.includes("127.0.0.1");
 }
 
 function safeCompareHex(a: string, b: string): boolean {
@@ -84,10 +106,52 @@ function verifyChapaWebhookSignature(req: Request): boolean {
   return false;
 }
 
-async function verifyTransactionWithChapa(txRef: string): Promise<ChapaVerifyResponse> {
+function isChapaV2PaymentPaid(result: ChapaV2VerifyResponse): boolean {
+  const paidStatuses = new Set(["success", "succeeded", "paid", "completed"]);
+
+  const innerStatus =
+    typeof result.data?.status === "string" ? result.data.status.trim().toLowerCase() : undefined;
+  if (innerStatus) {
+    return paidStatuses.has(innerStatus);
+  }
+
+  const topStatus =
+    typeof result.status === "string" ? result.status.trim().toLowerCase() : undefined;
+  if (topStatus) {
+    return paidStatuses.has(topStatus);
+  }
+
+  return false;
+}
+
+function extractWebhookReference(body: Record<string, unknown>): string {
+  const nested =
+    body.data && typeof body.data === "object" && !Array.isArray(body.data)
+      ? (body.data as Record<string, unknown>)
+      : undefined;
+
+  const candidates = [
+    body.merchant_reference,
+    nested?.merchant_reference,
+    body.tx_ref,
+    body.trx_ref,
+    nested?.tx_ref,
+    nested?.trx_ref,
+  ];
+
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+
+  return "";
+}
+
+async function verifyTransactionWithChapaV2(txRef: string): Promise<ChapaV2VerifyResponse> {
   const chapaSecret = getChapaSecretKey();
   const response = await fetch(
-    `https://api.chapa.co/v1/transaction/verify/${encodeURIComponent(txRef)}`,
+    `${CHAPA_V2_BASE_URL}/payments/${encodeURIComponent(txRef)}/verify`,
     {
       method: "GET",
       headers: {
@@ -96,9 +160,9 @@ async function verifyTransactionWithChapa(txRef: string): Promise<ChapaVerifyRes
     }
   );
 
-  const data = (await response.json().catch(() => ({}))) as ChapaVerifyResponse;
+  const data = (await response.json().catch(() => ({}))) as ChapaV2VerifyResponse;
   if (!response.ok) {
-    throw new AppError(502, "Failed to verify transaction with Chapa", data);
+    throw new AppError(502, "Failed to verify transaction with Chapa v2", data);
   }
   return data;
 }
@@ -163,44 +227,75 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
   const chapaSecret = getChapaSecretKey();
   const tx_ref = `SEE-${payment.id.slice(0, 8)}-${Date.now()}`;
 
-  const nameParts = payment.applications.full_name.trim().split(/\s+/);
+  const rawFullName = payment.applications.full_name.trim();
+  const nameParts = rawFullName ? rawFullName.split(/\s+/) : [];
   const first_name = nameParts[0] || "Member";
   const last_name = nameParts.slice(1).join(" ") || first_name;
 
-  const appBaseUrl = (process.env.APP_BASE_URL || "http://localhost:5000").replace(/\/$/, "");
+  const rawEmail = payment.applications.email?.trim() || "";
+  const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)
+    ? rawEmail
+    : "member@socialenterpriseethiopia.org";
+
+  const appBaseUrl = (process.env.APP_BASE_URL || "").trim().replace(/\/$/, "");
   const primaryOrigin = (process.env.CORS_ORIGIN || "http://localhost:3000")
     .split(",")[0]
     .trim()
     .replace(/\/$/, "");
 
-  const callback_url = `${appBaseUrl}/api/payments/chapa/webhook`;
   const baseReturnUrl = customReturnUrl ?? `${primaryOrigin}/profile/payment-callback`;
   const returnUrlObj = new URL(baseReturnUrl);
   returnUrlObj.searchParams.set("tx_ref", tx_ref);
   const return_url = returnUrlObj.toString();
 
-  const chapaRes = await fetch("https://api.chapa.co/v1/transaction/initialize", {
+  const payload: Record<string, unknown> = {
+    amount: Number(payment.amount),
+    currency: payment.currency || "ETB",
+    merchant_reference: tx_ref,
+    customer: {
+      email,
+      first_name,
+      last_name,
+    },
+  };
+
+  // Chapa v2 requires https:// for return_url and rejects localhost/http callback URLs
+  if (returnUrlObj.protocol === "https:") {
+    payload.return_url = return_url;
+  }
+
+  if (appBaseUrl && appBaseUrl.toLowerCase().startsWith("https://") && !isLocalhostUrl(appBaseUrl)) {
+    payload.callback_url = `${appBaseUrl}/api/payments/chapa/webhook`;
+  }
+
+  const chapaRes = await fetch(`${CHAPA_V2_BASE_URL}/payments/hosted`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${chapaSecret}`,
       "Content-Type": "application/json",
+      "Idempotency-Key": tx_ref,
     },
-    body: JSON.stringify({
-      amount: payment.amount.toString(),
-      currency: payment.currency || "ETB",
-      email: payment.applications.email,
-      first_name,
-      last_name,
-      tx_ref,
-      callback_url,
-      return_url,
-    }),
+    body: JSON.stringify(payload),
   });
 
-  const chapaData = (await chapaRes.json().catch(() => ({}))) as ChapaInitResponse;
-  if (!chapaRes.ok || chapaData.status !== "success" || !chapaData.data?.checkout_url) {
-    throw new AppError(502, "Failed to initialize Chapa payment", chapaData);
+  const chapaData = (await chapaRes.json().catch(() => ({}))) as ChapaV2InitResponse;
+  const checkout_url =
+    chapaData.data?.checkout_url ??
+    chapaData.checkout_url ??
+    chapaData.data?.payment_url ??
+    chapaData.payment_url;
+
+  if (!chapaRes.ok || !checkout_url) {
+    throw new AppError(502, "Failed to initialize Chapa v2 hosted payment", chapaData);
   }
+
+  const chapa_reference =
+    chapaData.data?.chapa_reference ??
+    chapaData.data?.reference ??
+    chapaData.chapa_reference ??
+    chapaData.reference ??
+    chapaData.data?.id ??
+    chapaData.id;
 
   await prisma.payments.update({
     where: { id: payment.id },
@@ -210,8 +305,9 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
   });
 
   res.status(200).json({
-    checkout_url: chapaData.data.checkout_url,
+    checkout_url,
     tx_ref,
+    ...(chapa_reference ? { chapa_reference } : {}),
   });
 }
 
@@ -235,16 +331,14 @@ export async function verifyChapaPayment(req: Request, res: Response): Promise<v
     throw new AppError(403, "Forbidden: you do not have access to this payment");
   }
 
+  // Idempotent: if already paid, return immediately with certificates
   if (payment.status === "paid") {
     res.status(200).json({ verified: true, payment });
     return;
   }
 
-  const chapaResult = await verifyTransactionWithChapa(txRef);
-  const isSuccess =
-    chapaResult.status === "success" && chapaResult.data?.status === "success";
-
-  if (!isSuccess) {
+  const chapaResult = await verifyTransactionWithChapaV2(txRef);
+  if (!isChapaV2PaymentPaid(chapaResult)) {
     throw new AppError(400, "Chapa transaction is not verified as successful", chapaResult);
   }
 
@@ -272,15 +366,14 @@ export async function handleChapaWebhook(req: Request, res: Response): Promise<v
   }
 
   const body = (req.body ?? {}) as Record<string, unknown>;
-  const rawTxRef = body.tx_ref ?? body.trx_ref;
-  const txRef = typeof rawTxRef === "string" ? rawTxRef.trim() : "";
+  const ref = extractWebhookReference(body);
 
-  if (!txRef) {
-    throw new AppError(400, "Missing tx_ref in webhook payload");
+  if (!ref) {
+    throw new AppError(400, "Missing merchant_reference or tx_ref in webhook payload");
   }
 
   const payment = await prisma.payments.findFirst({
-    where: { reference: txRef },
+    where: { reference: ref },
     include: PAYMENT_INCLUDE,
   });
 
@@ -294,11 +387,8 @@ export async function handleChapaWebhook(req: Request, res: Response): Promise<v
     return;
   }
 
-  const chapaResult = await verifyTransactionWithChapa(txRef);
-  const isSuccess =
-    chapaResult.status === "success" && chapaResult.data?.status === "success";
-
-  if (!isSuccess) {
+  const chapaResult = await verifyTransactionWithChapaV2(ref);
+  if (!isChapaV2PaymentPaid(chapaResult)) {
     res.status(200).json({ received: true, verified: false });
     return;
   }
@@ -308,7 +398,7 @@ export async function handleChapaWebhook(req: Request, res: Response): Promise<v
     data: {
       status: "paid",
       method: "chapa",
-      reference: txRef,
+      reference: ref,
     },
   });
 
