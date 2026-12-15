@@ -124,6 +124,30 @@ function isChapaV2PaymentPaid(result: ChapaV2VerifyResponse): boolean {
   return false;
 }
 
+function isChapaV2AmountMatch(result: ChapaV2VerifyResponse, expectedEtbAmount: number): boolean {
+  const rawReturned = result.data?.amount ?? result.amount;
+  if (rawReturned === undefined || rawReturned === null || rawReturned === "") {
+    return false;
+  }
+
+  const returnedAmount = Number(rawReturned);
+  if (Number.isNaN(returnedAmount)) {
+    return false;
+  }
+
+  const expectedCents = Math.round(expectedEtbAmount * 100);
+  return (
+    Math.abs(returnedAmount - expectedCents) < 0.01 ||
+    Math.abs(returnedAmount - expectedEtbAmount) < 0.01
+  );
+}
+
+function generateChapaMerchantReference(): string {
+  const ts = Date.now().toString(36);
+  const rand = crypto.randomBytes(2).toString("hex");
+  return `SEE-${ts}-${rand}`.slice(0, 20);
+}
+
 function extractWebhookReference(body: Record<string, unknown>): string {
   const nested =
     body.data && typeof body.data === "object" && !Array.isArray(body.data)
@@ -225,7 +249,13 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
   }
 
   const chapaSecret = getChapaSecretKey();
-  const tx_ref = `SEE-${payment.id.slice(0, 8)}-${Date.now()}`;
+  const amountInCents = Math.round(Number(payment.amount) * 100);
+  if (amountInCents < 100) {
+    throw new AppError(400, "Payment amount is below Chapa v2 minimum (100 cents / 1 ETB)");
+  }
+
+  // Chapa v2 enforces a maximum length of 20 characters for merchant_reference
+  const tx_ref = generateChapaMerchantReference();
 
   const rawFullName = payment.applications.full_name.trim();
   const nameParts = rawFullName ? rawFullName.split(/\s+/) : [];
@@ -249,7 +279,7 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
   const return_url = returnUrlObj.toString();
 
   const payload: Record<string, unknown> = {
-    amount: Number(payment.amount),
+    amount: amountInCents,
     currency: payment.currency || "ETB",
     merchant_reference: tx_ref,
     customer: {
@@ -260,7 +290,7 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
   };
 
   // Chapa v2 requires https:// for return_url and rejects localhost/http callback URLs
-  if (returnUrlObj.protocol === "https:") {
+  if (return_url.startsWith("https://")) {
     payload.return_url = return_url;
   }
 
@@ -289,13 +319,15 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
     throw new AppError(502, "Failed to initialize Chapa v2 hosted payment", chapaData);
   }
 
+  const checkoutUrlSegment = checkout_url.split("?")[0].split("/").filter(Boolean).pop();
   const chapa_reference =
     chapaData.data?.chapa_reference ??
     chapaData.data?.reference ??
     chapaData.chapa_reference ??
     chapaData.reference ??
     chapaData.data?.id ??
-    chapaData.id;
+    chapaData.id ??
+    checkoutUrlSegment;
 
   await prisma.payments.update({
     where: { id: payment.id },
@@ -340,6 +372,10 @@ export async function verifyChapaPayment(req: Request, res: Response): Promise<v
   const chapaResult = await verifyTransactionWithChapaV2(txRef);
   if (!isChapaV2PaymentPaid(chapaResult)) {
     throw new AppError(400, "Chapa transaction is not verified as successful", chapaResult);
+  }
+
+  if (!isChapaV2AmountMatch(chapaResult, Number(payment.amount))) {
+    throw new AppError(400, "Chapa verified amount does not match expected payment amount", chapaResult);
   }
 
   await prisma.payments.update({
@@ -388,7 +424,7 @@ export async function handleChapaWebhook(req: Request, res: Response): Promise<v
   }
 
   const chapaResult = await verifyTransactionWithChapaV2(ref);
-  if (!isChapaV2PaymentPaid(chapaResult)) {
+  if (!isChapaV2PaymentPaid(chapaResult) || !isChapaV2AmountMatch(chapaResult, Number(payment.amount))) {
     res.status(200).json({ received: true, verified: false });
     return;
   }
