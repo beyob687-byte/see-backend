@@ -14,6 +14,7 @@ import {
   createApplicationSchema,
   listApplicationsQuerySchema,
   reviewApplicationSchema,
+  setApplicationFeeSchema,
 } from "./applications.schema.js";
 
 const SAFE_USER_SELECT = {
@@ -29,6 +30,9 @@ const APPLICATION_INCLUDE = {
   payments: {
     include: {
       certificates: true,
+    },
+    orderBy: {
+      created_at: "desc" as const,
     },
   },
 } as const;
@@ -182,7 +186,7 @@ export async function reviewApplication(req: Request, res: Response): Promise<vo
 
   const existing = await prisma.applications.findUnique({
     where: { id },
-    select: { id: true },
+    include: { membership_types: true },
   });
 
   if (!existing) {
@@ -199,13 +203,160 @@ export async function reviewApplication(req: Request, res: Response): Promise<vo
     },
   });
 
-  // Re-fetch so PostgreSQL trigger-generated pending payment (create_payment_on_approval) is included
+  // Auto-waive student volunteer track applications (converts trigger-created 800 ETB pending payment into paid waiver)
+  const detailsObj =
+    existing.details && typeof existing.details === "object" && !Array.isArray(existing.details)
+      ? (existing.details as Record<string, unknown>)
+      : {};
+
+  if (
+    status === "approved" &&
+    existing.membership_types.subcategory === "student" &&
+    detailsObj.volunteerTrack === true
+  ) {
+    const pendingPayment = await prisma.payments.findFirst({
+      where: { application_id: id, status: "pending" },
+      orderBy: { created_at: "desc" },
+    });
+
+    if (pendingPayment) {
+      await prisma.payments.update({
+        where: { id: pendingPayment.id },
+        data: {
+          amount: 0,
+          status: "paid",
+          method: "volunteer_waiver",
+          reference: `VOLUNTEER-TRACK-${id.slice(0, 8)}`,
+        },
+      });
+    }
+  }
+
+  // Re-fetch so PostgreSQL trigger-generated payments and certificates are included
   const updated = await prisma.applications.findUnique({
     where: { id },
     include: APPLICATION_INCLUDE,
   });
 
   res.status(200).json(updated);
+}
+
+export async function setApplicationFee(req: Request, res: Response): Promise<void> {
+  const id = parseUuidParam(req.params.id, "application id");
+  const { amount, waive_immediately, note } = setApplicationFeeSchema.parse(req.body);
+
+  const application = await prisma.applications.findUnique({
+    where: { id },
+    include: { membership_types: true },
+  });
+
+  if (!application) {
+    throw new AppError(404, "Application not found");
+  }
+
+  if (application.status !== "approved") {
+    throw new AppError(400, "Custom fee can only be set for an approved application");
+  }
+
+  const existingPending = await prisma.payments.findFirst({
+    where: { application_id: id, status: "pending" },
+    select: { id: true },
+  });
+
+  if (existingPending) {
+    throw new AppError(409, "A pending payment already exists for this application");
+  }
+
+  const shouldWaive = amount === 0 || waive_immediately === true;
+  const currency = application.membership_types.currency || "ETB";
+
+  if (shouldWaive) {
+    await prisma.payments.create({
+      data: {
+        application_id: id,
+        amount,
+        currency,
+        status: "paid",
+        method: "fee_waiver",
+        reference: note || "BOARD-WAIVER",
+      },
+    });
+  } else {
+    await prisma.payments.create({
+      data: {
+        application_id: id,
+        amount,
+        currency,
+        status: "pending",
+        reference: note ?? null,
+      },
+    });
+  }
+
+  // Re-fetch so PostgreSQL triggers (set_payment_dates + issue_certificate_on_payment) are reflected
+  const updated = await prisma.applications.findUnique({
+    where: { id },
+    include: APPLICATION_INCLUDE,
+  });
+
+  res.status(200).json(updated);
+}
+
+export async function renewApplication(req: Request, res: Response): Promise<void> {
+  const id = parseUuidParam(req.params.id, "application id");
+
+  const application = await prisma.applications.findUnique({
+    where: { id },
+    include: { membership_types: true },
+  });
+
+  if (!application) {
+    throw new AppError(404, "Application not found");
+  }
+
+  const isPrivileged = req.user!.role === "admin" || req.user!.role === "finance";
+  if (!isPrivileged && application.user_id !== req.user!.id) {
+    throw new AppError(403, "Forbidden: you do not have permission to renew this application");
+  }
+
+  if (application.status !== "approved") {
+    throw new AppError(400, "Only approved applications can be renewed");
+  }
+
+  const existingPending = await prisma.payments.findFirst({
+    where: { application_id: id, status: "pending" },
+    select: { id: true },
+  });
+
+  if (existingPending) {
+    throw new AppError(409, "A pending payment already exists for this application");
+  }
+
+  if (application.membership_types.annual_fee === null) {
+    throw new AppError(
+      400,
+      "This membership type requires a custom fee. Please contact an administrator or finance officer to assign your renewal fee."
+    );
+  }
+
+  const payment = await prisma.payments.create({
+    data: {
+      application_id: application.id,
+      amount: application.membership_types.annual_fee,
+      currency: application.membership_types.currency || "ETB",
+      status: "pending",
+    },
+    include: {
+      applications: {
+        include: {
+          membership_types: true,
+        },
+      },
+      certificates: true,
+    },
+  });
+
+  res.status(201).json(payment);
 }
 
 export async function deleteApplication(req: Request, res: Response): Promise<void> {

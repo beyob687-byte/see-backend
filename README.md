@@ -56,7 +56,9 @@ Backend/
 │   │   ├── applications/      # /api/applications
 │   │   ├── payments/          # /api/payments
 │   │   ├── certificates/      # /api/certificates
-│   │   └── events/            # /api/events
+│   │   ├── events/            # /api/events
+│   │   ├── users/             # /api/users
+│   │   └── analytics/         # /api/admin/stats & /api/finance/summary
 │   ├── types/
 │   │   └── express.d.ts       # Express Request augmentation (user, rawBody)
 │   └── utils/
@@ -223,7 +225,9 @@ Response (`200 OK`):
 | `GET` | `/api/applications/me` | Authenticated | List current user's applications with relations |
 | `GET` | `/api/applications` | `admin`, `finance` | List all applications (filterable) |
 | `GET` | `/api/applications/:id` | Owner, `admin`, `finance` | Get single application with full relations |
-| `PATCH` | `/api/applications/:id/review` | `admin` | Approve or reject an application |
+| `PATCH` | `/api/applications/:id/review` | `admin` | Approve or reject an application (auto-waives student volunteer track) |
+| `PATCH` | `/api/applications/:id/set-fee` | `admin`, `finance` | Assign a custom fee or immediate waiver for an approved application |
+| `POST` | `/api/applications/:id/renew` | Owner, `admin`, `finance` | Create a pending annual renewal payment for an approved application |
 | `DELETE` | `/api/applications/:id` | Owner (`pending` only) or `admin` | Delete an application and its uploaded documents |
 
 #### `POST /api/applications`
@@ -267,7 +271,21 @@ or:
   "rejection_reason": "Missing commercial registration document."
 }
 ```
-> When approved, the PostgreSQL `create_payment_on_approval` trigger automatically creates a `'pending'` payment (if the membership type has an `annual_fee`). The endpoint re-fetches and returns the application including the newly generated `payments` object.
+> When approved, the PostgreSQL `create_payment_on_approval` trigger automatically creates a `'pending'` payment (if the membership type has an `annual_fee`). If `membership_types.subcategory === 'student'` and `details.volunteerTrack === true`, that pending payment is automatically converted to `amount: 0`, `status: 'paid'`, `method: 'volunteer_waiver'` so PostgreSQL issues the certificate immediately. The endpoint re-fetches and returns the application including `payments[]` and `certificates`.
+
+#### `PATCH /api/applications/:id/set-fee`
+Assign a custom fee (e.g., for Founding/Honorary Members with `annual_fee = NULL`) or waive immediately:
+```json
+{
+  "amount": 0,
+  "waive_immediately": true,
+  "note": "Board approved honorary waiver"
+}
+```
+If `amount === 0` or `waive_immediately === true`, the payment is recorded as `status: "paid"`, `method: "fee_waiver"`, triggering immediate certificate issuance.
+
+#### `POST /api/applications/:id/renew`
+Creates a new `pending` renewal payment using `membership_types.annual_fee` for an approved application (returns `409 Conflict` if a pending payment already exists, or `400` if the membership type has a custom/null fee).
 
 ---
 
@@ -283,23 +301,24 @@ or:
 | `PATCH` | `/api/payments/:id/confirm` | `admin`, `finance` | Manually confirm bank transfer / cash payments |
 
 #### `POST /api/payments/:id/chapa/initialize`
-Optional request body:
+Optional request body (`return_url` defaults to `${CORS_ORIGIN}/profile/payment-callback` and automatically appends `tx_ref` as a query parameter):
 ```json
 {
-  "return_url": "http://localhost:3000/payment/callback"
+  "return_url": "http://localhost:3000/profile/payment-callback"
 }
 ```
 Response (`200 OK`):
 ```json
 {
   "checkout_url": "https://checkout.chapa.co/checkout/payment/...",
-  "tx_ref": "SEE-<payment_id>-<timestamp>"
+  "tx_ref": "SEE-<payment_id_prefix>-<timestamp>"
 }
 ```
 
 #### `GET /api/payments/chapa/verify/:tx_ref` & `POST /api/payments/chapa/webhook`
 - Webhook verifies the HMAC-SHA256 signature from `x-chapa-signature` or `chapa-signature` using `CHAPA_WEBHOOK_SECRET`.
-- Both verify the transaction directly with Chapa (`https://api.chapa.co/v1/transaction/verify/:tx_ref`), update the payment to `status: "paid"` and `method: "chapa"`, and re-fetch the payment so trigger-populated `paid_at`, `expires_at`, and `certificates` are returned.
+- Both endpoints are **idempotent**: if the payment is already `'paid'`, they return `200` with the payment and `certificates` immediately without calling Chapa again.
+- Otherwise, they verify the transaction directly with Chapa (`https://api.chapa.co/v1/transaction/verify/:tx_ref`), update the payment to `status: "paid"` and `method: "chapa"`, and re-fetch the payment so trigger-populated `paid_at`, `expires_at`, and `certificates` are returned.
 
 #### `PATCH /api/payments/:id/confirm`
 Request body:
@@ -317,9 +336,12 @@ Updates `status` to `'paid'` and re-fetches the payment including the automatica
 
 | Method | Endpoint | Access | Description |
 | --- | --- | --- | --- |
-| `GET` | `/api/certificates/me` | Authenticated | List current user's certificates with payment validity & membership info |
+| `GET` | `/api/certificates/me` | Authenticated | List current user's enriched certificates ready for rendering |
+| `GET` | `/api/certificates/:id` | Owner, `admin`, `finance` | Get a single enriched certificate by UUID |
 | `GET` | `/api/certificates/verify/:code` | Public | Verify a certificate by its `verification_code` |
 | `PATCH` | `/api/certificates/:id/revoke` | `admin` | Revoke an issued certificate |
+
+> `GET /api/certificates/me` and `GET /api/certificates/:id` include computed template fields: `holder_name`, `membership_title`, `membership_category`, `certificate_number`, `issued_at`, `expires_at`, `verification_code`, `verification_url`, and `computed_status` (`valid` | `expired` | `revoked`).
 
 #### `GET /api/certificates/verify/:code`
 Calls PostgreSQL's `verify_certificate(code)` function.
@@ -368,6 +390,24 @@ Request body:
   "event_date": "2027-03-15"
 }
 ```
+
+---
+
+### 7. Admin User Management (`/api/users`)
+
+| Method | Endpoint | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/users` | `admin` | List users with `_count.applications` (supports `?role=` & `?search=`) |
+| `PATCH` | `/api/users/:id` | `admin` | Update `role` and/or `is_active` (blocks self-demotion & self-deactivation) |
+
+---
+
+### 8. Admin & Finance Analytics
+
+| Method | Endpoint | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/admin/stats` | `admin`, `finance` | Totals for users, applications (by status & category), certificates, and 5 recent applications |
+| `GET` | `/api/finance/summary` | `admin`, `finance` | `totalRevenue`, `pendingAmount`, status counts, `revenueByMethod`, `monthlyRevenue`, and 10 recent transactions |
 
 ---
 

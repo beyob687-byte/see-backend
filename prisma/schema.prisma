@@ -30,7 +30,7 @@ model applications {
   users_applications_reviewed_byTousers users?           @relation("applications_reviewed_byTousers", fields: [reviewed_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
   users_applications_user_idTousers     users            @relation("applications_user_idTousers", fields: [user_id], references: [id], onUpdate: NoAction)
   documents                             documents[]
-  payments                              payments?
+  payments                              payments[]
 
   @@index([status], map: "idx_applications_status")
   @@index([user_id], map: "idx_applications_user")
@@ -96,7 +96,8 @@ model membership_types {
 /// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
 model payments {
   id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  application_id String        @unique(map: "uq_one_pending_payment", where: raw("(status = 'pending'::text)")) @db.Uuid
+  // Note: PostgreSQL enforces partial unique index uq_one_pending_payment (application_id) WHERE status = 'pending'
+  application_id String        @db.Uuid
   amount         Decimal       @db.Decimal(12, 2)
   currency       String        @default("ETB")
   status         String        @default("pending")

@@ -83,3 +83,9 @@ export const reviewApplicationSchema = z.object({
   status: z.enum(["approved", "rejected"]),
   rejection_reason: z.string().trim().max(1000).optional().nullable(),
 });
+
+export const setApplicationFeeSchema = z.object({
+  amount: z.coerce.number().min(0, "Amount must be greater than or equal to 0"),
+  waive_immediately: z.boolean().optional().default(false),
+  note: z.string().trim().max(255).optional().nullable(),
+});

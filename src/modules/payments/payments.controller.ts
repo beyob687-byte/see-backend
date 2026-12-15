@@ -161,18 +161,23 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
   }
 
   const chapaSecret = getChapaSecretKey();
-  const tx_ref = `SEE-${payment.id}-${Date.now()}`;
+  const tx_ref = `SEE-${payment.id.slice(0, 8)}-${Date.now()}`;
 
   const nameParts = payment.applications.full_name.trim().split(/\s+/);
   const first_name = nameParts[0] || "Member";
   const last_name = nameParts.slice(1).join(" ") || first_name;
 
   const appBaseUrl = (process.env.APP_BASE_URL || "http://localhost:5000").replace(/\/$/, "");
-  const frontendBaseUrl = (process.env.CORS_ORIGIN || "http://localhost:3000").replace(/\/$/, "");
+  const primaryOrigin = (process.env.CORS_ORIGIN || "http://localhost:3000")
+    .split(",")[0]
+    .trim()
+    .replace(/\/$/, "");
 
   const callback_url = `${appBaseUrl}/api/payments/chapa/webhook`;
-  const return_url =
-    customReturnUrl ?? `${frontendBaseUrl}/payment/callback?tx_ref=${encodeURIComponent(tx_ref)}`;
+  const baseReturnUrl = customReturnUrl ?? `${primaryOrigin}/profile/payment-callback`;
+  const returnUrlObj = new URL(baseReturnUrl);
+  returnUrlObj.searchParams.set("tx_ref", tx_ref);
+  const return_url = returnUrlObj.toString();
 
   const chapaRes = await fetch("https://api.chapa.co/v1/transaction/initialize", {
     method: "POST",
@@ -274,6 +279,21 @@ export async function handleChapaWebhook(req: Request, res: Response): Promise<v
     throw new AppError(400, "Missing tx_ref in webhook payload");
   }
 
+  const payment = await prisma.payments.findFirst({
+    where: { reference: txRef },
+    include: PAYMENT_INCLUDE,
+  });
+
+  if (!payment) {
+    throw new AppError(404, "Matching payment record not found");
+  }
+
+  // Idempotent: if already paid, return immediately without calling Chapa again
+  if (payment.status === "paid") {
+    res.status(200).json({ received: true, verified: true, payment });
+    return;
+  }
+
   const chapaResult = await verifyTransactionWithChapa(txRef);
   const isSuccess =
     chapaResult.status === "success" && chapaResult.data?.status === "success";
@@ -283,24 +303,14 @@ export async function handleChapaWebhook(req: Request, res: Response): Promise<v
     return;
   }
 
-  const payment = await prisma.payments.findFirst({
-    where: { reference: txRef },
+  await prisma.payments.update({
+    where: { id: payment.id },
+    data: {
+      status: "paid",
+      method: "chapa",
+      reference: txRef,
+    },
   });
-
-  if (!payment) {
-    throw new AppError(404, "Matching payment record not found");
-  }
-
-  if (payment.status !== "paid") {
-    await prisma.payments.update({
-      where: { id: payment.id },
-      data: {
-        status: "paid",
-        method: "chapa",
-        reference: txRef,
-      },
-    });
-  }
 
   // Re-fetch so trigger-generated certificate and dates are included
   const updatedPayment = await prisma.payments.findUnique({

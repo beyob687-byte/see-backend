@@ -5,12 +5,14 @@ import helmet from "helmet";
 import morgan from "morgan";
 import { errorHandler } from "./middlewares/error.middleware.js";
 import { UPLOADS_ROOT } from "./middlewares/upload.middleware.js";
+import analyticsRoutes from "./modules/analytics/analytics.routes.js";
 import applicationsRoutes from "./modules/applications/applications.routes.js";
 import authRoutes from "./modules/auth/auth.routes.js";
 import certificatesRoutes from "./modules/certificates/certificates.routes.js";
 import eventsRoutes from "./modules/events/events.routes.js";
 import membershipsRoutes from "./modules/memberships/memberships.routes.js";
 import paymentsRoutes from "./modules/payments/payments.routes.js";
+import usersRoutes from "./modules/users/users.routes.js";
 
 const app = express();
 
@@ -52,6 +54,8 @@ app.use("/api/applications", applicationsRoutes);
 app.use("/api/payments", paymentsRoutes);
 app.use("/api/certificates", certificatesRoutes);
 app.use("/api/events", eventsRoutes);
+app.use("/api/users", usersRoutes);
+app.use("/api", analyticsRoutes);
 
 app.use((_req, res) => {
   res.status(404).json({ error: "Route not found" });

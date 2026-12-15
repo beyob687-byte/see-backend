@@ -12,6 +12,96 @@ interface VerifyCertificateRow {
   result: string;
 }
 
+const CERTIFICATE_INCLUDE = {
+  payments: {
+    select: {
+      id: true,
+      amount: true,
+      currency: true,
+      status: true,
+      method: true,
+      reference: true,
+      paid_at: true,
+      expires_at: true,
+      applications: {
+        include: {
+          membership_types: true,
+        },
+      },
+    },
+  },
+} as const;
+
+function pickNonEmptyString(value: unknown): string | null {
+  if (typeof value === "string" && value.trim().length > 0) {
+    return value.trim();
+  }
+  return null;
+}
+
+function getPrimaryFrontendOrigin(): string {
+  return (process.env.CORS_ORIGIN || "http://localhost:3000")
+    .split(",")[0]
+    .trim()
+    .replace(/\/$/, "");
+}
+
+function enrichCertificate<
+  T extends {
+    status: string;
+    certificate_number: string;
+    verification_code: string;
+    issued_at: Date;
+    payments: {
+      expires_at: Date | null;
+      applications: {
+        full_name: string;
+        details: unknown;
+        membership_types: {
+          title: string;
+          category: string;
+        };
+      };
+    };
+  },
+>(cert: T) {
+  const application = cert.payments.applications;
+  const details =
+    application.details &&
+    typeof application.details === "object" &&
+    !Array.isArray(application.details)
+      ? (application.details as Record<string, unknown>)
+      : {};
+
+  const holder_name =
+    pickNonEmptyString(details.companyName) ||
+    pickNonEmptyString(details.institutionName) ||
+    pickNonEmptyString(details.organizationName) ||
+    pickNonEmptyString(details.nomineeName) ||
+    application.full_name;
+
+  const expires_at = cert.payments.expires_at;
+  let computed_status: "valid" | "expired" | "revoked" = "valid";
+  if (cert.status === "revoked") {
+    computed_status = "revoked";
+  } else if (expires_at && expires_at.getTime() < Date.now()) {
+    computed_status = "expired";
+  }
+
+  return {
+    ...cert,
+    holder_name,
+    membership_title: application.membership_types.title,
+    membership_category: application.membership_types.category,
+    certificate_number: cert.certificate_number,
+    issued_at: cert.issued_at,
+    expires_at,
+    verification_code: cert.verification_code,
+    verification_url: `${getPrimaryFrontendOrigin()}/?verify=${cert.verification_code}`,
+    computed_status,
+  };
+}
+
 export async function listMyCertificates(req: Request, res: Response): Promise<void> {
   const userId = req.user!.id;
 
@@ -23,29 +113,31 @@ export async function listMyCertificates(req: Request, res: Response): Promise<v
         },
       },
     },
-    include: {
-      payments: {
-        select: {
-          id: true,
-          amount: true,
-          currency: true,
-          status: true,
-          method: true,
-          reference: true,
-          paid_at: true,
-          expires_at: true,
-          applications: {
-            include: {
-              membership_types: true,
-            },
-          },
-        },
-      },
-    },
+    include: CERTIFICATE_INCLUDE,
     orderBy: { issued_at: "desc" },
   });
 
-  res.status(200).json(certificates);
+  res.status(200).json(certificates.map(enrichCertificate));
+}
+
+export async function getCertificateById(req: Request, res: Response): Promise<void> {
+  const id = parseUuidParam(req.params.id, "certificate id");
+
+  const certificate = await prisma.certificates.findUnique({
+    where: { id },
+    include: CERTIFICATE_INCLUDE,
+  });
+
+  if (!certificate) {
+    throw new AppError(404, "Certificate not found");
+  }
+
+  const isPrivileged = req.user!.role === "admin" || req.user!.role === "finance";
+  if (!isPrivileged && certificate.payments.applications.user_id !== req.user!.id) {
+    throw new AppError(403, "Forbidden: you do not have access to this certificate");
+  }
+
+  res.status(200).json(enrichCertificate(certificate));
 }
 
 export async function verifyCertificate(req: Request, res: Response): Promise<void> {
