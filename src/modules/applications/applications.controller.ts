@@ -20,6 +20,16 @@ import {
   setApplicationFeeSchema,
 } from "./applications.schema.js";
 
+const AUTH_USER_SELECT = {
+  id: true,
+  email: true,
+  full_name: true,
+  role: true,
+  is_active: true,
+  created_at: true,
+  updated_at: true,
+} as const;
+
 const SAFE_USER_SELECT = {
   id: true,
   email: true,
@@ -113,7 +123,7 @@ export async function applyWithAccount(req: Request, res: Response): Promise<voi
           full_name: parsed.full_name,
           role: "member",
         },
-        select: SAFE_USER_SELECT,
+        select: AUTH_USER_SELECT,
       });
 
       const createdApp = await tx.applications.create({

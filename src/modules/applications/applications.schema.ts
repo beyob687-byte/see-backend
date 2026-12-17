@@ -74,7 +74,7 @@ export const createApplicationSchema = z.object({
 });
 
 export const applyWithAccountSchema = createApplicationSchema.extend({
-  password: z.string().min(8, "Password must be at least 8 characters").max(128),
+  password: z.string().min(6, "Password must be at least 6 characters").max(128),
 });
 
 export const listApplicationsQuerySchema = z.object({
