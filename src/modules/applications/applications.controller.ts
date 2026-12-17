@@ -160,7 +160,7 @@ export async function applyWithAccount(req: Request, res: Response): Promise<voi
     });
 
     const token = jwt.sign(
-      { userId: user.id, email: user.email, role: user.role },
+      { id: user.id, email: user.email, role: user.role },
       jwtSecret,
       { expiresIn: "7d" }
     );
