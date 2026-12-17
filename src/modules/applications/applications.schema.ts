@@ -73,6 +73,10 @@ export const createApplicationSchema = z.object({
   ),
 });
 
+export const applyWithAccountSchema = createApplicationSchema.extend({
+  password: z.string().min(8, "Password must be at least 8 characters").max(128),
+});
+
 export const listApplicationsQuerySchema = z.object({
   status: z.enum(["pending", "approved", "rejected"]).optional(),
   category: z.string().trim().min(1).optional(),

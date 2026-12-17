@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import bcrypt from "bcryptjs";
 import type { Request, Response } from "express";
+import jwt from "jsonwebtoken";
 import type { Prisma } from "../../../generated/prisma/client.js";
 import { prisma } from "../../config/prisma.js";
 import {
@@ -11,6 +13,7 @@ import {
 import { AppError } from "../../utils/app-error.js";
 import { parseUuidParam } from "../../utils/validators.js";
 import {
+  applyWithAccountSchema,
   createApplicationSchema,
   listApplicationsQuerySchema,
   reviewApplicationSchema,
@@ -37,6 +40,138 @@ const APPLICATION_INCLUDE = {
   },
 } as const;
 
+function collectDocEntries(
+  uploadedFiles: Record<string, Express.Multer.File[]> | undefined
+): Array<{
+  doc_type: string;
+  storage_path: string;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+}> {
+  const docEntries: Array<{
+    doc_type: string;
+    storage_path: string;
+    file_name: string;
+    mime_type: string;
+    size_bytes: number;
+  }> = [];
+
+  if (!uploadedFiles) return docEntries;
+
+  for (const docType of ALLOWED_DOC_TYPES) {
+    const filesForType = uploadedFiles[docType];
+    if (!filesForType) continue;
+    for (const file of filesForType) {
+      docEntries.push({
+        doc_type: docType,
+        storage_path: `/uploads/applications/${file.filename}`,
+        file_name: file.originalname,
+        mime_type: file.mimetype,
+        size_bytes: file.size,
+      });
+    }
+  }
+  return docEntries;
+}
+
+export async function applyWithAccount(req: Request, res: Response): Promise<void> {
+  const uploadedFiles = req.files as Record<string, Express.Multer.File[]> | undefined;
+
+  try {
+    const parsed = applyWithAccountSchema.parse(req.body);
+    const normalizedEmail = parsed.email.toLowerCase();
+
+    const existing = await prisma.users.findFirst({
+      where: { email: { equals: normalizedEmail, mode: "insensitive" } },
+      select: { id: true },
+    });
+    if (existing) {
+      throw new AppError(409, "An account with this email already exists. Please log in first.");
+    }
+
+    const membershipType = await prisma.membership_types.findUnique({
+      where: { id: parsed.membership_type_id },
+    });
+    if (!membershipType || !membershipType.is_active) {
+      throw new AppError(404, "Selected membership type does not exist or is inactive");
+    }
+
+    const jwtSecret = process.env.JWT_SECRET;
+    if (!jwtSecret) {
+      throw new AppError(500, "JWT_SECRET is not configured");
+    }
+
+    const passwordHash = await bcrypt.hash(parsed.password, 10);
+    const docEntries = collectDocEntries(uploadedFiles);
+
+    const { user, application } = await prisma.$transaction(async (tx) => {
+      const createdUser = await tx.users.create({
+        data: {
+          email: normalizedEmail,
+          password_hash: passwordHash,
+          full_name: parsed.full_name,
+          role: "member",
+        },
+        select: SAFE_USER_SELECT,
+      });
+
+      const createdApp = await tx.applications.create({
+        data: {
+          user_id: createdUser.id,
+          membership_type_id: parsed.membership_type_id,
+          status: "approved",
+          full_name: parsed.full_name,
+          email: normalizedEmail,
+          phone: parsed.phone,
+          national_id: parsed.national_id ?? null,
+          referral_source: parsed.referral_source ?? null,
+          membership_reasons: parsed.membership_reasons,
+          details: parsed.details as Prisma.InputJsonValue,
+        },
+      });
+
+      if (docEntries.length > 0) {
+        await tx.documents.createMany({
+          data: docEntries.map((doc) => ({
+            application_id: createdApp.id,
+            ...doc,
+          })),
+        });
+      }
+
+      if (membershipType.annual_fee !== null && Number(membershipType.annual_fee) > 0) {
+        await tx.payments.create({
+          data: {
+            application_id: createdApp.id,
+            amount: membershipType.annual_fee,
+            currency: membershipType.currency,
+            status: "pending",
+          },
+        });
+      }
+
+      const fullApp = await tx.applications.findUniqueOrThrow({
+        where: { id: createdApp.id },
+        include: APPLICATION_INCLUDE,
+      });
+
+      return { user: createdUser, application: fullApp };
+    });
+
+    const token = jwt.sign(
+      { userId: user.id, email: user.email, role: user.role },
+      jwtSecret,
+      { expiresIn: "7d" }
+    );
+
+    res.status(201).json({ token, user, application });
+  } catch (err) {
+    cleanupUploadedFiles(uploadedFiles);
+    throw err;
+  }
+}
+
 export async function createApplication(req: Request, res: Response): Promise<void> {
   const uploadedFiles = req.files as Record<string, Express.Multer.File[]> | undefined;
 
@@ -52,35 +187,14 @@ export async function createApplication(req: Request, res: Response): Promise<vo
       throw new AppError(404, "Selected membership type does not exist or is inactive");
     }
 
-    const docEntries: Array<{
-      doc_type: string;
-      storage_path: string;
-      file_name: string;
-      mime_type: string;
-      size_bytes: number;
-    }> = [];
-
-    if (uploadedFiles) {
-      for (const docType of ALLOWED_DOC_TYPES) {
-        const filesForType = uploadedFiles[docType];
-        if (!filesForType) continue;
-        for (const file of filesForType) {
-          docEntries.push({
-            doc_type: docType,
-            storage_path: `/uploads/applications/${file.filename}`,
-            file_name: file.originalname,
-            mime_type: file.mimetype,
-            size_bytes: file.size,
-          });
-        }
-      }
-    }
+    const docEntries = collectDocEntries(uploadedFiles);
 
     const created = await prisma.$transaction(async (tx) => {
       const application = await tx.applications.create({
         data: {
           user_id: userId,
           membership_type_id: parsed.membership_type_id,
+          status: "approved",
           full_name: parsed.full_name,
           email: parsed.email,
           phone: parsed.phone,
@@ -97,6 +211,17 @@ export async function createApplication(req: Request, res: Response): Promise<vo
             application_id: application.id,
             ...doc,
           })),
+        });
+      }
+
+      if (membershipType.annual_fee !== null && Number(membershipType.annual_fee) > 0) {
+        await tx.payments.create({
+          data: {
+            application_id: application.id,
+            amount: membershipType.annual_fee,
+            currency: membershipType.currency,
+            status: "pending",
+          },
         });
       }
 
