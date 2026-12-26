@@ -5,12 +5,19 @@ import { prisma } from "../../config/prisma.js";
 import { AppError } from "../../utils/app-error.js";
 import { parseUuidParam } from "../../utils/validators.js";
 import {
+  type ChapaV2InitResponse,
+  type ChapaV2VerifyResponse,
+  toMinorUnits,
+  validateChapaV2Verification,
+} from "./chapa.utils.js";
+import {
   confirmPaymentSchema,
   initializeChapaSchema,
   listPaymentsQuerySchema,
 } from "./payments.schema.js";
 
 const CHAPA_V2_BASE_URL = "https://api.chapa.global/v2";
+const CHAPA_REQUEST_TIMEOUT_MS = 15_000;
 
 const PAYMENT_INCLUDE = {
   applications: {
@@ -20,41 +27,6 @@ const PAYMENT_INCLUDE = {
   },
   certificates: true,
 } as const;
-
-interface ChapaV2InitResponse {
-  status?: string;
-  message?: unknown;
-  checkout_url?: string;
-  payment_url?: string;
-  reference?: string;
-  chapa_reference?: string;
-  id?: string;
-  data?: {
-    checkout_url?: string;
-    payment_url?: string;
-    reference?: string;
-    chapa_reference?: string;
-    merchant_reference?: string;
-    id?: string;
-  };
-}
-
-interface ChapaV2VerifyResponse {
-  status?: string;
-  message?: unknown;
-  reference?: string;
-  merchant_reference?: string;
-  amount?: string | number;
-  currency?: string;
-  data?: {
-    status?: string;
-    tx_ref?: string;
-    reference?: string;
-    merchant_reference?: string;
-    amount?: string | number;
-    currency?: string;
-  };
-}
 
 function getChapaSecretKey(): string {
   const key = process.env.CHAPA_SECRET_KEY;
@@ -106,45 +78,9 @@ function verifyChapaWebhookSignature(req: Request): boolean {
   return false;
 }
 
-function isChapaV2PaymentPaid(result: ChapaV2VerifyResponse): boolean {
-  const paidStatuses = new Set(["success", "succeeded", "paid", "completed"]);
-
-  const innerStatus =
-    typeof result.data?.status === "string" ? result.data.status.trim().toLowerCase() : undefined;
-  if (innerStatus) {
-    return paidStatuses.has(innerStatus);
-  }
-
-  const topStatus =
-    typeof result.status === "string" ? result.status.trim().toLowerCase() : undefined;
-  if (topStatus) {
-    return paidStatuses.has(topStatus);
-  }
-
-  return false;
-}
-
-function isChapaV2AmountMatch(result: ChapaV2VerifyResponse, expectedEtbAmount: number): boolean {
-  const rawReturned = result.data?.amount ?? result.amount;
-  if (rawReturned === undefined || rawReturned === null || rawReturned === "") {
-    return false;
-  }
-
-  const returnedAmount = Number(rawReturned);
-  if (Number.isNaN(returnedAmount)) {
-    return false;
-  }
-
-  const expectedCents = Math.round(expectedEtbAmount * 100);
-  return (
-    Math.abs(returnedAmount - expectedCents) < 0.01 ||
-    Math.abs(returnedAmount - expectedEtbAmount) < 0.01
-  );
-}
-
 function generateChapaMerchantReference(): string {
   const ts = Date.now().toString(36);
-  const rand = crypto.randomBytes(2).toString("hex");
+  const rand = crypto.randomBytes(3).toString("hex");
   return `SEE-${ts}-${rand}`.slice(0, 20);
 }
 
@@ -181,6 +117,7 @@ async function verifyTransactionWithChapaV2(txRef: string): Promise<ChapaV2Verif
       headers: {
         Authorization: `Bearer ${chapaSecret}`,
       },
+      signal: AbortSignal.timeout(CHAPA_REQUEST_TIMEOUT_MS),
     }
   );
 
@@ -189,6 +126,39 @@ async function verifyTransactionWithChapaV2(txRef: string): Promise<ChapaV2Verif
     throw new AppError(502, "Failed to verify transaction with Chapa v2", data);
   }
   return data;
+}
+
+async function markChapaPaymentPaidAtomically(paymentId: string, txRef: string) {
+  return prisma.$transaction(async (tx) => {
+    const updated = await tx.payments.updateMany({
+      where: {
+        id: paymentId,
+        status: "pending",
+        reference: txRef,
+      },
+      data: {
+        status: "paid",
+        method: "chapa",
+        reference: txRef,
+      },
+    });
+
+    // Re-fetch so PostgreSQL trigger-set dates and generated certificate are returned
+    const latest = await tx.payments.findUnique({
+      where: { id: paymentId },
+      include: PAYMENT_INCLUDE,
+    });
+
+    if (!latest) {
+      throw new AppError(404, "Payment not found");
+    }
+
+    if (updated.count === 0 && latest.status !== "paid") {
+      throw new AppError(409, `Payment cannot be marked as paid from status '${latest.status}'`);
+    }
+
+    return latest;
+  });
 }
 
 export async function listMyPayments(req: Request, res: Response): Promise<void> {
@@ -249,8 +219,8 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
   }
 
   const chapaSecret = getChapaSecretKey();
-  const amountInCents = Math.round(Number(payment.amount) * 100);
-  if (amountInCents < 100) {
+  const amountInCents = toMinorUnits(payment.amount);
+  if (!Number.isSafeInteger(amountInCents) || amountInCents < 100) {
     throw new AppError(400, "Payment amount is below Chapa v2 minimum (100 cents / 1 ETB)");
   }
 
@@ -306,6 +276,7 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
       "Idempotency-Key": tx_ref,
     },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(CHAPA_REQUEST_TIMEOUT_MS),
   });
 
   const chapaData = (await chapaRes.json().catch(() => ({}))) as ChapaV2InitResponse;
@@ -329,12 +300,16 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
     chapaData.id ??
     checkoutUrlSegment;
 
-  await prisma.payments.update({
-    where: { id: payment.id },
+  const refUpdate = await prisma.payments.updateMany({
+    where: { id: payment.id, status: "pending" },
     data: {
       reference: tx_ref,
     },
   });
+
+  if (refUpdate.count === 0) {
+    throw new AppError(409, "Payment status changed before Chapa checkout could be recorded");
+  }
 
   res.status(200).json({
     checkout_url,
@@ -369,29 +344,22 @@ export async function verifyChapaPayment(req: Request, res: Response): Promise<v
     return;
   }
 
+  if (payment.status !== "pending") {
+    throw new AppError(400, `Cannot verify payment with status '${payment.status}'`);
+  }
+
   const chapaResult = await verifyTransactionWithChapaV2(txRef);
-  if (!isChapaV2PaymentPaid(chapaResult)) {
-    throw new AppError(400, "Chapa transaction is not verified as successful", chapaResult);
-  }
-
-  if (!isChapaV2AmountMatch(chapaResult, Number(payment.amount))) {
-    throw new AppError(400, "Chapa verified amount does not match expected payment amount", chapaResult);
-  }
-
-  await prisma.payments.update({
-    where: { id: payment.id },
-    data: {
-      status: "paid",
-      method: "chapa",
-      reference: txRef,
-    },
+  const verification = validateChapaV2Verification(chapaResult, {
+    expectedAmount: payment.amount,
+    expectedCurrency: payment.currency || "ETB",
+    expectedMerchantReference: txRef,
   });
 
-  // Re-fetch so PostgreSQL trigger-set dates and generated certificate are returned
-  const updatedPayment = await prisma.payments.findUnique({
-    where: { id: payment.id },
-    include: PAYMENT_INCLUDE,
-  });
+  if (!verification.ok) {
+    throw new AppError(400, verification.message, chapaResult);
+  }
+
+  const updatedPayment = await markChapaPaymentPaidAtomically(payment.id, txRef);
 
   res.status(200).json({ verified: true, payment: updatedPayment });
 }
@@ -423,26 +391,24 @@ export async function handleChapaWebhook(req: Request, res: Response): Promise<v
     return;
   }
 
-  const chapaResult = await verifyTransactionWithChapaV2(ref);
-  if (!isChapaV2PaymentPaid(chapaResult) || !isChapaV2AmountMatch(chapaResult, Number(payment.amount))) {
+  if (payment.status !== "pending") {
     res.status(200).json({ received: true, verified: false });
     return;
   }
 
-  await prisma.payments.update({
-    where: { id: payment.id },
-    data: {
-      status: "paid",
-      method: "chapa",
-      reference: ref,
-    },
+  const chapaResult = await verifyTransactionWithChapaV2(ref);
+  const verification = validateChapaV2Verification(chapaResult, {
+    expectedAmount: payment.amount,
+    expectedCurrency: payment.currency || "ETB",
+    expectedMerchantReference: ref,
   });
 
-  // Re-fetch so trigger-generated certificate and dates are included
-  const updatedPayment = await prisma.payments.findUnique({
-    where: { id: payment.id },
-    include: PAYMENT_INCLUDE,
-  });
+  if (!verification.ok) {
+    res.status(200).json({ received: true, verified: false });
+    return;
+  }
+
+  const updatedPayment = await markChapaPaymentPaidAtomically(payment.id, ref);
 
   res.status(200).json({ received: true, verified: true, payment: updatedPayment });
 }
