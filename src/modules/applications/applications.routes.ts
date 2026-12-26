@@ -2,6 +2,7 @@ import { Router } from "express";
 import { authenticate, authorize } from "../../middlewares/auth.middleware.js";
 import { applicationDocumentsUpload } from "../../middlewares/upload.middleware.js";
 import {
+  applyWithAccount,
   createApplication,
   deleteApplication,
   getApplicationById,
@@ -14,6 +15,7 @@ import {
 
 const router = Router();
 
+router.post("/apply", applicationDocumentsUpload, applyWithAccount);
 router.post("/", authenticate, applicationDocumentsUpload, createApplication);
 router.get("/me", authenticate, listMyApplications);
 router.get("/", authenticate, authorize("admin", "finance"), listAllApplications);
