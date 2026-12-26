@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import { prisma } from "../../config/prisma.js";
+import { notifyUser } from "../notifications/notifications.service.js";
 import { AppError } from "../../utils/app-error.js";
 import { parseUuidParam } from "../../utils/validators.js";
 import { revokeCertificateSchema } from "./certificates.schema.js";
@@ -172,6 +173,22 @@ export async function revokeCertificate(req: Request, res: Response): Promise<vo
 
   const existing = await prisma.certificates.findUnique({
     where: { id },
+    include: {
+      payments: {
+        select: {
+          id: true,
+          application_id: true,
+          applications: {
+            select: {
+              user_id: true,
+              membership_types: {
+                select: { title: true },
+              },
+            },
+          },
+        },
+      },
+    },
   });
 
   if (!existing) {
@@ -186,6 +203,25 @@ export async function revokeCertificate(req: Request, res: Response): Promise<vo
       revoked_reason,
     },
   });
+
+  if (existing.status !== "revoked") {
+    await notifyUser({
+      userId: existing.payments.applications.user_id,
+      type: "certificate_revoked",
+      title: "Membership Certificate Revoked",
+      message: `Your ${existing.payments.applications.membership_types.title} membership certificate (${updated.certificate_number}) has been revoked. Reason: ${revoked_reason}`,
+      link: "/profile",
+      metadata: {
+        applicationId: existing.payments.application_id,
+        paymentId: existing.payments.id,
+        certificateId: updated.id,
+        certificateNumber: updated.certificate_number,
+        membershipTitle: existing.payments.applications.membership_types.title,
+        revokedReason: revoked_reason,
+      },
+      dedupeKey: `certificate_revoked:${updated.id}`,
+    });
+  }
 
   res.status(200).json(updated);
 }

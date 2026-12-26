@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { Request, Response } from "express";
 import type { Prisma } from "../../../generated/prisma/client.js";
 import { prisma } from "../../config/prisma.js";
+import { notifyUser } from "../notifications/notifications.service.js";
 import { AppError } from "../../utils/app-error.js";
 import { parseUuidParam } from "../../utils/validators.js";
 import {
@@ -18,6 +19,81 @@ import {
 
 const CHAPA_V2_BASE_URL = "https://api.chapa.global/v2";
 const CHAPA_REQUEST_TIMEOUT_MS = 15_000;
+const CHAPA_FAILED_STATUSES = new Set(["failed", "cancelled", "canceled", "expired", "declined"]);
+
+function isChapaTerminalFailureStatus(result: ChapaV2VerifyResponse): boolean {
+  const txStatus =
+    typeof result.data?.status === "string" ? result.data.status.trim().toLowerCase() : "";
+  return txStatus.length > 0 && CHAPA_FAILED_STATUSES.has(txStatus);
+}
+
+interface PaidPaymentNotificationContext {
+  id: string;
+  application_id: string;
+  amount: { toString(): string };
+  currency: string;
+  method: string | null;
+  reference: string | null;
+  expires_at: Date | null;
+  applications: {
+    user_id: string;
+    membership_types: {
+      title: string;
+    };
+  };
+  certificates: {
+    id: string;
+    certificate_number: string;
+  } | null;
+}
+
+async function notifyPaymentPaidAndCertificateIssued(
+  payment: PaidPaymentNotificationContext
+): Promise<void> {
+  const userId = payment.applications.user_id;
+  const membershipTitle = payment.applications.membership_types.title;
+  const amountStr = payment.amount.toString();
+  const currency = payment.currency || "ETB";
+
+  await notifyUser({
+    userId,
+    type: "payment_verified",
+    title: "Payment Verified Successfully",
+    message: `Your payment of ${amountStr} ${currency} for ${membershipTitle} membership has been verified and confirmed.`,
+    link: "/profile",
+    metadata: {
+      applicationId: payment.application_id,
+      paymentId: payment.id,
+      amount: amountStr,
+      currency,
+      paymentMethod: payment.method ?? "chapa",
+      reference: payment.reference ?? undefined,
+      membershipTitle,
+      ...(payment.expires_at ? { expiresAt: payment.expires_at.toISOString() } : {}),
+    },
+    dedupeKey: `payment_verified:${payment.id}`,
+  });
+
+  if (payment.certificates) {
+    await notifyUser({
+      userId,
+      type: "certificate_issued",
+      title: "Membership Certificate Issued",
+      message: `Your ${membershipTitle} membership certificate (${payment.certificates.certificate_number}) has been generated and issued. You can view and download it from your portal.`,
+      link: "/profile",
+      metadata: {
+        applicationId: payment.application_id,
+        paymentId: payment.id,
+        certificateId: payment.certificates.id,
+        certificateNumber: payment.certificates.certificate_number,
+        reference: payment.reference ?? undefined,
+        membershipTitle,
+        ...(payment.expires_at ? { expiresAt: payment.expires_at.toISOString() } : {}),
+      },
+      dedupeKey: `certificate_issued:${payment.certificates.id}`,
+    });
+  }
+}
 
 const PAYMENT_INCLUDE = {
   applications: {
@@ -157,7 +233,7 @@ async function markChapaPaymentPaidAtomically(paymentId: string, txRef: string) 
       throw new AppError(409, `Payment cannot be marked as paid from status '${latest.status}'`);
     }
 
-    return latest;
+    return { payment: latest, newlyPaid: updated.count > 0 };
   });
 }
 
@@ -203,7 +279,13 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
 
   const payment = await prisma.payments.findUnique({
     where: { id },
-    include: { applications: true },
+    include: {
+      applications: {
+        include: {
+          membership_types: true,
+        },
+      },
+    },
   });
 
   if (!payment) {
@@ -311,6 +393,24 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
     throw new AppError(409, "Payment status changed before Chapa checkout could be recorded");
   }
 
+  await notifyUser({
+    userId: payment.applications.user_id,
+    type: "payment_initiated",
+    title: "Payment Checkout Initiated",
+    message: `Your Chapa payment session of ${payment.amount.toString()} ${payment.currency || "ETB"} has been initiated. Complete the checkout to finalize your membership.`,
+    link: "/profile",
+    metadata: {
+      applicationId: payment.application_id,
+      paymentId: payment.id,
+      amount: payment.amount.toString(),
+      currency: payment.currency || "ETB",
+      paymentMethod: "Chapa",
+      reference: tx_ref,
+      membershipTitle: payment.applications.membership_types?.title,
+    },
+    dedupeKey: `payment_initiated:${payment.id}:${tx_ref}`,
+  });
+
   res.status(200).json({
     checkout_url,
     tx_ref,
@@ -356,10 +456,36 @@ export async function verifyChapaPayment(req: Request, res: Response): Promise<v
   });
 
   if (!verification.ok) {
+    if (verification.code === "NOT_PAID" && isChapaTerminalFailureStatus(chapaResult)) {
+      await notifyUser({
+        userId: payment.applications.user_id,
+        type: "payment_failed",
+        title: "Payment Verification Failed",
+        message: `Your Chapa payment of ${payment.amount.toString()} ${payment.currency || "ETB"} could not be completed. Please try initiating the payment again from your portal.`,
+        link: "/profile",
+        metadata: {
+          applicationId: payment.application_id,
+          paymentId: payment.id,
+          amount: payment.amount.toString(),
+          currency: payment.currency || "ETB",
+          paymentMethod: "Chapa",
+          reference: txRef,
+          membershipTitle: payment.applications.membership_types.title,
+        },
+        dedupeKey: `payment_failed:${payment.id}:${txRef}`,
+      });
+    }
     throw new AppError(400, verification.message, chapaResult);
   }
 
-  const updatedPayment = await markChapaPaymentPaidAtomically(payment.id, txRef);
+  const { payment: updatedPayment, newlyPaid } = await markChapaPaymentPaidAtomically(
+    payment.id,
+    txRef
+  );
+
+  if (newlyPaid) {
+    await notifyPaymentPaidAndCertificateIssued(updatedPayment);
+  }
 
   res.status(200).json({ verified: true, payment: updatedPayment });
 }
@@ -404,11 +530,37 @@ export async function handleChapaWebhook(req: Request, res: Response): Promise<v
   });
 
   if (!verification.ok) {
+    if (verification.code === "NOT_PAID" && isChapaTerminalFailureStatus(chapaResult)) {
+      await notifyUser({
+        userId: payment.applications.user_id,
+        type: "payment_failed",
+        title: "Payment Verification Failed",
+        message: `Your Chapa payment of ${payment.amount.toString()} ${payment.currency || "ETB"} could not be completed. Please try initiating the payment again from your portal.`,
+        link: "/profile",
+        metadata: {
+          applicationId: payment.application_id,
+          paymentId: payment.id,
+          amount: payment.amount.toString(),
+          currency: payment.currency || "ETB",
+          paymentMethod: "Chapa",
+          reference: ref,
+          membershipTitle: payment.applications.membership_types.title,
+        },
+        dedupeKey: `payment_failed:${payment.id}:${ref}`,
+      });
+    }
     res.status(200).json({ received: true, verified: false });
     return;
   }
 
-  const updatedPayment = await markChapaPaymentPaidAtomically(payment.id, ref);
+  const { payment: updatedPayment, newlyPaid } = await markChapaPaymentPaidAtomically(
+    payment.id,
+    ref
+  );
+
+  if (newlyPaid) {
+    await notifyPaymentPaidAndCertificateIssued(updatedPayment);
+  }
 
   res.status(200).json({ received: true, verified: true, payment: updatedPayment });
 }
@@ -443,6 +595,10 @@ export async function confirmManualPayment(req: Request, res: Response): Promise
     where: { id },
     include: PAYMENT_INCLUDE,
   });
+
+  if (updatedPayment) {
+    await notifyPaymentPaidAndCertificateIssued(updatedPayment);
+  }
 
   res.status(200).json(updatedPayment);
 }

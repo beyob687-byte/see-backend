@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { prisma } from "../../config/prisma.js";
 import { getJwtSecret } from "../../middlewares/auth.middleware.js";
+import { notifyUser } from "../notifications/notifications.service.js";
 import { AppError } from "../../utils/app-error.js";
 import { loginSchema, registerSchema, updateProfileSchema } from "./auth.schema.js";
 
@@ -52,6 +53,16 @@ export async function register(req: Request, res: Response): Promise<void> {
   });
 
   const token = signToken(user);
+
+  await notifyUser({
+    userId: user.id,
+    type: "registration_completed",
+    title: "Welcome to Social Enterprise Ethiopia",
+    message:
+      "Your SEE Membership Portal account has been created successfully. You can now submit your membership application and manage your membership online.",
+    link: "/profile",
+    dedupeKey: `registration_completed:${user.id}`,
+  });
 
   res.status(201).json({ token, user });
 }

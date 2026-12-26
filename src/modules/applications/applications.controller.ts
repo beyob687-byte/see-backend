@@ -10,6 +10,7 @@ import {
   cleanupUploadedFiles,
   UPLOADS_ROOT,
 } from "../../middlewares/upload.middleware.js";
+import { notifyUser } from "../notifications/notifications.service.js";
 import { AppError } from "../../utils/app-error.js";
 import { parseUuidParam } from "../../utils/validators.js";
 import {
@@ -175,6 +176,29 @@ export async function applyWithAccount(req: Request, res: Response): Promise<voi
       { expiresIn: "7d" }
     );
 
+    const pendingPayment = application.payments.find((p) => p.status === "pending");
+    await notifyUser({
+      userId: user.id,
+      type: "application_submitted",
+      title: "Membership Application Submitted",
+      message: pendingPayment
+        ? `Your account and ${application.membership_types.title} membership application have been submitted. Please complete your membership fee payment of ${pendingPayment.amount.toString()} ${pendingPayment.currency} to receive your membership certificate.`
+        : `Your account and ${application.membership_types.title} membership application have been submitted successfully.`,
+      link: "/profile",
+      metadata: {
+        applicationId: application.id,
+        membershipTitle: application.membership_types.title,
+        ...(pendingPayment
+          ? {
+              paymentId: pendingPayment.id,
+              amount: pendingPayment.amount.toString(),
+              currency: pendingPayment.currency,
+            }
+          : {}),
+      },
+      dedupeKey: `application_submitted:${application.id}`,
+    });
+
     res.status(201).json({ token, user, application });
   } catch (err) {
     cleanupUploadedFiles(uploadedFiles);
@@ -239,6 +263,29 @@ export async function createApplication(req: Request, res: Response): Promise<vo
         where: { id: application.id },
         include: APPLICATION_INCLUDE,
       });
+    });
+
+    const pendingPayment = created.payments.find((p) => p.status === "pending");
+    await notifyUser({
+      userId: created.user_id,
+      type: "application_submitted",
+      title: "Membership Application Submitted",
+      message: pendingPayment
+        ? `Your ${created.membership_types.title} membership application has been submitted. Please complete your membership fee payment of ${pendingPayment.amount.toString()} ${pendingPayment.currency} to receive your membership certificate.`
+        : `Your ${created.membership_types.title} membership application has been submitted successfully.`,
+      link: "/profile",
+      metadata: {
+        applicationId: created.id,
+        membershipTitle: created.membership_types.title,
+        ...(pendingPayment
+          ? {
+              paymentId: pendingPayment.id,
+              amount: pendingPayment.amount.toString(),
+              currency: pendingPayment.currency,
+            }
+          : {}),
+      },
+      dedupeKey: `application_submitted:${created.id}`,
     });
 
     res.status(201).json(created);
@@ -373,6 +420,70 @@ export async function reviewApplication(req: Request, res: Response): Promise<vo
     include: APPLICATION_INCLUDE,
   });
 
+  if (updated && existing.status !== status) {
+    if (status === "approved") {
+      const pendingPayment = updated.payments.find((p) => p.status === "pending");
+      const paidPayment = updated.payments.find((p) => p.status === "paid");
+
+      await notifyUser({
+        userId: existing.user_id,
+        type: "application_approved",
+        title: "Membership Application Approved",
+        message: pendingPayment
+          ? `Congratulations! Your ${existing.membership_types.title} application has been approved. Please complete your payment of ${pendingPayment.amount.toString()} ${pendingPayment.currency} to activate your membership.`
+          : `Congratulations! Your ${existing.membership_types.title} application has been approved.`,
+        link: "/profile",
+        metadata: {
+          applicationId: updated.id,
+          membershipTitle: existing.membership_types.title,
+          ...(pendingPayment
+            ? {
+                paymentId: pendingPayment.id,
+                amount: pendingPayment.amount.toString(),
+                currency: pendingPayment.currency,
+              }
+            : {}),
+        },
+        dedupeKey: `application_approved:${updated.id}`,
+      });
+
+      if (paidPayment?.certificates) {
+        await notifyUser({
+          userId: existing.user_id,
+          type: "certificate_issued",
+          title: "Membership Certificate Issued",
+          message: `Your ${existing.membership_types.title} membership certificate (${paidPayment.certificates.certificate_number}) has been issued and is ready to view in your portal.`,
+          link: "/profile",
+          metadata: {
+            applicationId: updated.id,
+            paymentId: paidPayment.id,
+            certificateId: paidPayment.certificates.id,
+            certificateNumber: paidPayment.certificates.certificate_number,
+            membershipTitle: existing.membership_types.title,
+            ...(paidPayment.expires_at ? { expiresAt: paidPayment.expires_at.toISOString() } : {}),
+          },
+          dedupeKey: `certificate_issued:${paidPayment.certificates.id}`,
+        });
+      }
+    } else if (status === "rejected") {
+      await notifyUser({
+        userId: existing.user_id,
+        type: "application_rejected",
+        title: "Membership Application Update",
+        message: rejection_reason
+          ? `Your ${existing.membership_types.title} membership application could not be approved at this time. Reason: ${rejection_reason}`
+          : `Your ${existing.membership_types.title} membership application could not be approved at this time. Please check your portal for details.`,
+        link: "/profile",
+        metadata: {
+          applicationId: updated.id,
+          membershipTitle: existing.membership_types.title,
+          ...(rejection_reason ? { rejectionReason: rejection_reason } : {}),
+        },
+        dedupeKey: `application_rejected:${updated.id}`,
+      });
+    }
+  }
+
   res.status(200).json(updated);
 }
 
@@ -434,6 +545,66 @@ export async function setApplicationFee(req: Request, res: Response): Promise<vo
     include: APPLICATION_INCLUDE,
   });
 
+  const latestPayment = updated?.payments[0];
+  if (updated && latestPayment) {
+    if (shouldWaive && latestPayment.status === "paid") {
+      await notifyUser({
+        userId: application.user_id,
+        type: "payment_verified",
+        title: "Membership Fee Waived & Confirmed",
+        message: `Your ${application.membership_types.title} membership fee has been waived and confirmed.`,
+        link: "/profile",
+        metadata: {
+          applicationId: application.id,
+          paymentId: latestPayment.id,
+          amount: latestPayment.amount.toString(),
+          currency: latestPayment.currency,
+          paymentMethod: latestPayment.method ?? "fee_waiver",
+          reference: latestPayment.reference ?? undefined,
+          membershipTitle: application.membership_types.title,
+          ...(latestPayment.expires_at ? { expiresAt: latestPayment.expires_at.toISOString() } : {}),
+        },
+        dedupeKey: `payment_verified:${latestPayment.id}`,
+      });
+
+      if (latestPayment.certificates) {
+        await notifyUser({
+          userId: application.user_id,
+          type: "certificate_issued",
+          title: "Membership Certificate Issued",
+          message: `Your ${application.membership_types.title} membership certificate (${latestPayment.certificates.certificate_number}) has been issued and is ready in your portal.`,
+          link: "/profile",
+          metadata: {
+            applicationId: application.id,
+            paymentId: latestPayment.id,
+            certificateId: latestPayment.certificates.id,
+            certificateNumber: latestPayment.certificates.certificate_number,
+            membershipTitle: application.membership_types.title,
+            ...(latestPayment.expires_at ? { expiresAt: latestPayment.expires_at.toISOString() } : {}),
+          },
+          dedupeKey: `certificate_issued:${latestPayment.certificates.id}`,
+        });
+      }
+    } else if (latestPayment.status === "pending") {
+      await notifyUser({
+        userId: application.user_id,
+        type: "payment_initiated",
+        title: "Membership Fee Assigned",
+        message: `A membership fee of ${latestPayment.amount.toString()} ${latestPayment.currency} has been assigned to your ${application.membership_types.title} application. Please complete your payment in the portal.`,
+        link: "/profile",
+        metadata: {
+          applicationId: application.id,
+          paymentId: latestPayment.id,
+          amount: latestPayment.amount.toString(),
+          currency: latestPayment.currency,
+          reference: latestPayment.reference ?? undefined,
+          membershipTitle: application.membership_types.title,
+        },
+        dedupeKey: `payment_fee_assigned:${latestPayment.id}`,
+      });
+    }
+  }
+
   res.status(200).json(updated);
 }
 
@@ -489,6 +660,22 @@ export async function renewApplication(req: Request, res: Response): Promise<voi
       },
       certificates: true,
     },
+  });
+
+  await notifyUser({
+    userId: application.user_id,
+    type: "membership_renewed",
+    title: "Membership Renewal Initiated",
+    message: `A renewal payment of ${payment.amount.toString()} ${payment.currency} has been created for your ${application.membership_types.title} membership. Please complete payment to extend your membership for another year.`,
+    link: "/profile",
+    metadata: {
+      applicationId: application.id,
+      paymentId: payment.id,
+      amount: payment.amount.toString(),
+      currency: payment.currency,
+      membershipTitle: application.membership_types.title,
+    },
+    dedupeKey: `membership_renewed:${payment.id}`,
   });
 
   res.status(201).json(payment);
