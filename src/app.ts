@@ -10,6 +10,7 @@ import applicationsRoutes from "./modules/applications/applications.routes.js";
 import authRoutes from "./modules/auth/auth.routes.js";
 import certificatesRoutes from "./modules/certificates/certificates.routes.js";
 import eventsRoutes from "./modules/events/events.routes.js";
+import expensesRoutes from "./modules/expenses/expenses.routes.js";
 import membershipsRoutes from "./modules/memberships/memberships.routes.js";
 import notificationsRoutes from "./modules/notifications/notifications.routes.js";
 import paymentsRoutes from "./modules/payments/payments.routes.js";
@@ -56,6 +57,7 @@ app.use("/api/payments", paymentsRoutes);
 app.use("/api/notifications", notificationsRoutes);
 app.use("/api/certificates", certificatesRoutes);
 app.use("/api/events", eventsRoutes);
+app.use("/api/expenses", expensesRoutes);
 app.use("/api/users", usersRoutes);
 app.use("/api", analyticsRoutes);
 
