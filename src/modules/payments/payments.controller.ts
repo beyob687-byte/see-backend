@@ -296,6 +296,10 @@ export async function initializeChapaPayment(req: Request, res: Response): Promi
     throw new AppError(403, "Forbidden: you can only initialize your own payment");
   }
 
+  if (payment.applications.status !== "approved") {
+    throw new AppError(400, "Payment can only be initialized after the application is approved");
+  }
+
   if (payment.status !== "pending") {
     throw new AppError(400, `Cannot initialize payment with status '${payment.status}'`);
   }

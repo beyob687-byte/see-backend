@@ -65,23 +65,26 @@ Authorization: Bearer <jwt_token>
 
 ## 3. Core End-to-End Integration Flows
 
-### Flow A: Instant New Member Application + Chapa Payment + Certificate
+### Flow A: New Member Application → Admin Approval → Chapa Payment → Certificate
 
 1. **Fetch membership tiers:** `GET /api/memberships` → let the user pick a `membership_type_id`.
 2. **Submit application + create account in one step:** `POST /api/applications/apply` (`multipart/form-data`)
-   - Creates the user account, creates an approved application, creates a `pending` payment (if `annual_fee > 0`), sends an `application_submitted` in-app + email notification, and returns `{ token, user, application }`.
-   - Save `token` and read `paymentId = application.payments[0]?.id`.
+   - Creates the user account, creates a **`pending`** application (with **no** payment yet), sends an `application_submitted` in-app + email notification, and returns `{ token, user, application }`.
+   - Save `token` and show a "Pending Admin Review" status (redirect to `/profile`, **not** Chapa).
    - *(Already logged-in members call `POST /api/applications` instead with their Bearer token.)*
-3. **Initialize Chapa checkout:** `POST /api/payments/:paymentId/chapa/initialize`
+3. **Admin reviews and approves:** `PATCH /api/applications/:id/review` with `{ "status": "approved" }`
+   - PostgreSQL's `trg_create_payment_on_approval` trigger automatically creates the `pending` payment (for tiers with a non-null `annual_fee`).
+   - Backend sends an `application_approved` in-app + email notification inviting the member to pay.
+4. **Member initializes Chapa checkout (only after approval):** `POST /api/payments/:paymentId/chapa/initialize`
    - Optional body: `{ "return_url": "https://your-frontend.com/profile/payment-callback" }`.
    - Returns `{ checkout_url, tx_ref, chapa_reference? }`.
    - Save `tx_ref` (e.g. `localStorage`) and redirect the user to `checkout_url`.
-4. **Verify payment on return:**
+5. **Verify payment on return:**
    - When Chapa redirects back to `/profile/payment-callback?tx_ref=...`, **never mark the payment paid on the frontend alone**.
    - Call `GET /api/payments/chapa/verify/:tx_ref` with the user's Bearer token.
    - Backend verifies status, `merchant_reference`, currency, and amount (accounting for Chapa's `service_fee`) server-side with Chapa API v2, atomically marks the payment `paid`, auto-generates the membership certificate via PostgreSQL trigger, and sends `payment_verified` + `certificate_issued` notifications (in-app + email).
    - Safe to call multiple times (idempotent).
-5. **Display certificate & notifications:**
+6. **Display certificate & notifications:**
    - Fetch enriched certificates via `GET /api/certificates/me`.
    - Fetch notifications via `GET /api/notifications` and unread badge via `GET /api/notifications/unread-count`.
 

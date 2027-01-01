@@ -131,7 +131,7 @@ export async function applyWithAccount(req: Request, res: Response): Promise<voi
         data: {
           user_id: createdUser.id,
           membership_type_id: parsed.membership_type_id,
-          status: "approved",
+          status: "pending",
           full_name: parsed.full_name,
           email: normalizedEmail,
           phone: parsed.phone,
@@ -151,17 +151,6 @@ export async function applyWithAccount(req: Request, res: Response): Promise<voi
         });
       }
 
-      if (membershipType.annual_fee !== null && Number(membershipType.annual_fee) > 0) {
-        await tx.payments.create({
-          data: {
-            application_id: createdApp.id,
-            amount: membershipType.annual_fee,
-            currency: membershipType.currency,
-            status: "pending",
-          },
-        });
-      }
-
       const fullApp = await tx.applications.findUniqueOrThrow({
         where: { id: createdApp.id },
         include: APPLICATION_INCLUDE,
@@ -176,25 +165,15 @@ export async function applyWithAccount(req: Request, res: Response): Promise<voi
       { expiresIn: "7d" }
     );
 
-    const pendingPayment = application.payments.find((p) => p.status === "pending");
     await notifyUser({
       userId: user.id,
       type: "application_submitted",
       title: "Membership Application Submitted",
-      message: pendingPayment
-        ? `Your account and ${application.membership_types.title} membership application have been submitted. Please complete your membership fee payment of ${pendingPayment.amount.toString()} ${pendingPayment.currency} to receive your membership certificate.`
-        : `Your account and ${application.membership_types.title} membership application have been submitted successfully.`,
+      message: `Your account and ${application.membership_types.title} membership application have been submitted and are now pending admin review. Once approved, you will be notified to complete your membership payment.`,
       link: "/profile",
       metadata: {
         applicationId: application.id,
         membershipTitle: application.membership_types.title,
-        ...(pendingPayment
-          ? {
-              paymentId: pendingPayment.id,
-              amount: pendingPayment.amount.toString(),
-              currency: pendingPayment.currency,
-            }
-          : {}),
       },
       dedupeKey: `application_submitted:${application.id}`,
     });
@@ -228,7 +207,7 @@ export async function createApplication(req: Request, res: Response): Promise<vo
         data: {
           user_id: userId,
           membership_type_id: parsed.membership_type_id,
-          status: "approved",
+          status: "pending",
           full_name: parsed.full_name,
           email: parsed.email,
           phone: parsed.phone,
@@ -248,42 +227,21 @@ export async function createApplication(req: Request, res: Response): Promise<vo
         });
       }
 
-      if (membershipType.annual_fee !== null && Number(membershipType.annual_fee) > 0) {
-        await tx.payments.create({
-          data: {
-            application_id: application.id,
-            amount: membershipType.annual_fee,
-            currency: membershipType.currency,
-            status: "pending",
-          },
-        });
-      }
-
       return tx.applications.findUniqueOrThrow({
         where: { id: application.id },
         include: APPLICATION_INCLUDE,
       });
     });
 
-    const pendingPayment = created.payments.find((p) => p.status === "pending");
     await notifyUser({
       userId: created.user_id,
       type: "application_submitted",
       title: "Membership Application Submitted",
-      message: pendingPayment
-        ? `Your ${created.membership_types.title} membership application has been submitted. Please complete your membership fee payment of ${pendingPayment.amount.toString()} ${pendingPayment.currency} to receive your membership certificate.`
-        : `Your ${created.membership_types.title} membership application has been submitted successfully.`,
+      message: `Your ${created.membership_types.title} membership application has been submitted and is now pending admin review. Once approved, you will be notified to complete your membership payment.`,
       link: "/profile",
       metadata: {
         applicationId: created.id,
         membershipTitle: created.membership_types.title,
-        ...(pendingPayment
-          ? {
-              paymentId: pendingPayment.id,
-              amount: pendingPayment.amount.toString(),
-              currency: pendingPayment.currency,
-            }
-          : {}),
       },
       dedupeKey: `application_submitted:${created.id}`,
     });
